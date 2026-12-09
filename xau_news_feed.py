@@ -886,27 +886,53 @@ def _xau_rec(px, prev, t, name="ทอง XAUUSD (Spot)"):
 
 
 async def _xau_spot(c):
-    """ราคาทองแบบสดจาก GC=F (Yahoo) — อัปเดตระหว่างวัน / ใกล้เคียงทิศทาง XAUUSD"""
-    # ใช้ Futures ก่อน เพราะอัปเดต real-time (currency-api เป็นรายวัน ราคาจะค้าง)
+    """ราคา XAUUSD จาก TradingView CFD (ใกล้โบรก) → fallback Yahoo GC=F"""
+    # 1) TradingView scanner (CFD)
     try:
-        r = await _get(c, "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1m&range=1d", timeout=12)
+        body = {
+            "filter": [{"left": "name", "operation": "match", "right": "XAUUSD"}],
+            "columns": ["name", "close", "change", "description", "exchange"],
+            "range": [0, 15],
+        }
+        r = await c.post(
+            "https://scanner.tradingview.com/cfd/scan",
+            json=body,
+            headers={"User-Agent": UA, "Accept": "application/json",
+                     "Origin": "https://www.tradingview.com",
+                     "Referer": "https://www.tradingview.com/"},
+            timeout=12,
+        )
         r.raise_for_status()
-        res = r.json()["chart"]["result"][0]
-        m = res["meta"]
-        px = m.get("regularMarketPrice")
-        prev = m.get("chartPreviousClose") or m.get("previousClose") or px
-        return _xau_rec(px, prev, m.get("regularMarketTime") or time.time(), "ทอง (live)")
+        rows = r.json().get("data") or []
+        best = None
+        for row in rows:
+            d = row.get("d") or []
+            if len(d) < 3:
+                continue
+            try:
+                px = float(d[1]); chg = float(d[2])
+            except (TypeError, ValueError):
+                continue
+            if 1000 < px < 10000:
+                best = (px, chg)
+                ex = str(d[4] if len(d) > 4 else "").upper()
+                if any(x in ex for x in ("OANDA", "FOREXCOM", "EIGHTCAP", "ICMARKETS", "PEPPERSTONE", "STONE", "SAXOS")):
+                    break
+        if best:
+            px, chg_pct = best
+            prev = px / (1 + chg_pct / 100) if chg_pct != -100 else px
+            return _xau_rec(px, prev, time.time(), "ทอง XAUUSD")
+        raise ValueError("TradingView ไม่มีแถว XAUUSD")
     except Exception as ex:
-        _log(f"XAU GC=F -> {_err(ex)} {str(ex)[:100]}")
-    # fallback: currency-api (รายวัน)
-    r = await _get(c, "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=12)
+        _log(f"XAU TradingView -> {_err(ex)} {str(ex)[:120]}")
+    # 2) fallback: Yahoo GC=F
+    r = await _get(c, "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1m&range=1d", timeout=12)
     r.raise_for_status()
-    j = r.json()
-    xau = (j.get("usd") or {}).get("xau")
-    if not xau:
-        raise ValueError("ไม่มีราคาทองจากทุกแหล่ง")
-    px = 1.0 / float(xau)
-    return _xau_rec(px, px, time.time(), "ทอง (รายวัน)")
+    res = r.json()["chart"]["result"][0]
+    m = res["meta"]
+    px = m.get("regularMarketPrice")
+    prev = m.get("chartPreviousClose") or m.get("previousClose") or px
+    return _xau_rec(px, prev, m.get("regularMarketTime") or time.time(), "ทอง (Futures)")
 
 
 async def _fred(c):
