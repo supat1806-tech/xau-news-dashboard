@@ -886,43 +886,27 @@ def _xau_rec(px, prev, t, name="ทอง XAUUSD (Spot)"):
 
 
 async def _xau_spot(c):
-    """ราคา XAUUSD Spot จาก currency-api (ใกล้เคียงโบรก) — fallback เป็น GC=F ถ้าจำเป็น"""
-    # 1) Spot จาก currency-api (usd→xau = ounces ต่อ 1 USD → กลับเศษ)
+    """ราคาทองแบบสดจาก GC=F (Yahoo) — อัปเดตระหว่างวัน / ใกล้เคียงทิศทาง XAUUSD"""
+    # ใช้ Futures ก่อน เพราะอัปเดต real-time (currency-api เป็นรายวัน ราคาจะค้าง)
     try:
-        r = await _get(c, "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=12)
+        r = await _get(c, "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1m&range=1d", timeout=12)
         r.raise_for_status()
-        j = r.json()
-        xau = (j.get("usd") or {}).get("xau")
-        if not xau:
-            raise ValueError("ไม่มี xau ใน currency-api")
-        px = 1.0 / float(xau)
-        prev = None
-        try:
-            from datetime import date as _date
-            d = j.get("date") or ""
-            if d:
-                y, m, dd = map(int, d[:10].split("-"))
-                prev_d = (_date(y, m, dd) - timedelta(days=1)).isoformat()
-                r2 = await _get(c, f"https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@{prev_d}/v1/currencies/usd.json", timeout=10)
-                if r2.status_code == 200:
-                    x2 = (r2.json().get("usd") or {}).get("xau")
-                    if x2:
-                        prev = 1.0 / float(x2)
-        except Exception:
-            pass
-        if not prev:
-            prev = px
-        return _xau_rec(px, prev, time.time(), "ทอง XAUUSD (Spot)")
+        res = r.json()["chart"]["result"][0]
+        m = res["meta"]
+        px = m.get("regularMarketPrice")
+        prev = m.get("chartPreviousClose") or m.get("previousClose") or px
+        return _xau_rec(px, prev, m.get("regularMarketTime") or time.time(), "ทอง (live)")
     except Exception as ex:
-        _log(f"XAU spot currency-api -> {_err(ex)} {str(ex)[:100]}")
-    # 2) fallback: GC=F Futures จาก Yahoo
-    r = await _get(c, "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=5m&range=1d", timeout=12)
+        _log(f"XAU GC=F -> {_err(ex)} {str(ex)[:100]}")
+    # fallback: currency-api (รายวัน)
+    r = await _get(c, "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=12)
     r.raise_for_status()
-    res = r.json()["chart"]["result"][0]
-    m = res["meta"]
-    px = m.get("regularMarketPrice")
-    prev = m.get("chartPreviousClose") or m.get("previousClose") or px
-    return _xau_rec(px, prev, m.get("regularMarketTime") or time.time(), "ทอง (Futures GC=F)")
+    j = r.json()
+    xau = (j.get("usd") or {}).get("xau")
+    if not xau:
+        raise ValueError("ไม่มีราคาทองจากทุกแหล่ง")
+    px = 1.0 / float(xau)
+    return _xau_rec(px, px, time.time(), "ทอง (รายวัน)")
 
 
 async def _fred(c):
