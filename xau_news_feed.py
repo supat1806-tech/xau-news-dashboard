@@ -845,7 +845,7 @@ MKT = {
     "US2Y":   ("2YY=F", "ผลตอบแทนพันธบัตร 2 ปี", "bp", -1, 0.7, 8),
     "EURUSD": ("EURUSD=X", "EUR/USD", "pct", 1, 0.6, 0.5),
     "USDJPY": ("JPY=X", "USD/JPY", "pct", -1, 0.4, 0.6),
-    "XAU":    ("XAUUSD=X", "ทอง XAUUSD (Spot)", "pct", 0, 0, 1),
+    # XAU ดึงแยกด้วย _xau_spot (Yahoo ไม่มี XAUUSD=X)
     "XAG":    ("SI=F", "เงิน (Futures)", "pct", 0, 0, 1),
 }
 _mkt = {"t": 0.0, "busy": False, "drivers": {}, "big": {}, "err": {}, "next": {}}
@@ -874,6 +874,50 @@ async def _yahoo(c, key):
     m = res["meta"]
     closes = [x for x in ((res.get("indicators", {}).get("quote") or [{}])[0].get("close") or []) if x is not None]
     return _drv_record(key, m.get("regularMarketPrice"), m.get("chartPreviousClose") or m.get("previousClose"), m.get("regularMarketTime"), closes)
+
+
+async def _xau_spot(c):
+    """ราคา XAUUSD Spot จาก currency-api (ใกล้เคียงโบรก) — fallback เป็น GC=F ถ้าจำเป็น"""
+    # 1) Spot จาก currency-api (usd→xau เป็น ounces ต่อ 1 USD → กลับเศษ)
+    try:
+        r = await _get(c, "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=12)
+        r.raise_for_status()
+        j = r.json()
+        xau = (j.get("usd") or {}).get("xau")
+        if not xau:
+            raise ValueError("ไม่มี xau ใน currency-api")
+        px = 1.0 / float(xau)
+        # ย้อนหลัง 1 วัน เพื่อคำนวณ % เปลี่ยน
+        prev = None
+        try:
+            from datetime import date as _date
+            d = j.get("date") or ""
+            if d:
+                y, m, dd = map(int, d[:10].split("-"))
+                prev_d = (_date(y, m, dd) - timedelta(days=1)).isoformat()
+                r2 = await _get(c, f"https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@{prev_d}/v1/currencies/usd.json", timeout=10)
+                if r2.status_code == 200:
+                    x2 = (r2.json().get("usd") or {}).get("xau")
+                    if x2:
+                        prev = 1.0 / float(x2)
+        except Exception:
+            pass
+        if not prev:
+            prev = px  # ไม่มีข้อมูลเมื่อวาน → % = 0
+        rec = _drv_record("XAU", px, prev, time.time())
+        rec.update(name="ทอง XAUUSD (Spot)", key="XAU")
+        return rec
+    except Exception as ex:
+        _log(f"XAU spot currency-api -> {_err(ex)} {str(ex)[:100]}")
+    # 2) fallback: GC=F Futures จาก Yahoo
+    r = await _get(c, "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=5m&range=1d", timeout=12)
+    r.raise_for_status()
+    res = r.json()["chart"]["result"][0]
+    m = res["meta"]
+    closes = [x for x in ((res.get("indicators", {}).get("quote") or [{}])[0].get("close") or []) if x is not None]
+    rec = _drv_record("XAU", m.get("regularMarketPrice"), m.get("chartPreviousClose") or m.get("previousClose"), m.get("regularMarketTime"), closes)
+    rec.update(name="ทอง (Futures GC=F)", key="XAU")
+    return rec
 
 
 async def _fred(c):
@@ -921,6 +965,7 @@ async def refresh_market():
     try:
         async with httpx.AsyncClient(headers={"User-Agent": UA, "Accept": "application/json,*/*"}) as c:
             jobs = {k: _yahoo(c, k) for k in MKT}
+            jobs["XAU"] = _xau_spot(c)   # Spot XAUUSD (ไม่ผ่าน Yahoo XAUUSD=X ที่ 404)
             for k, fn in (("REAL10", _fred if FRED_KEY else None), ("COT", _cot), ("GDELT", _gdelt)):
                 if fn and now - _mkt["next"].get(k, 0) >= _SLOW[k]:
                     jobs[k] = fn(c)
@@ -1526,7 +1571,7 @@ function renderGold(){
   const chgTxt=chg==null?"":((chg>=0?"+":"")+chg.toFixed(2)+"%");
   el.innerHTML=`ทอง <span style="color:${col}">$${g.px.toFixed(1)}${arrow} ${chgTxt}</span>`;
   el.style.color="var(--gold)";
-  el.title=g.fresh?"ราคาทอง XAUUSD Spot จาก Yahoo":"ข้อมูลทองอาจเก่า";
+  el.title=g.fresh?"ราคาทอง XAUUSD Spot":"ข้อมูลทองอาจเก่า";
 }
 function renderMaster(){if(!CAL||!CAL.combined)return;const c=CAL.combined,L=mlabel(c,CAL.outlook),bp=Math.round((c.total+100)/2);
   $("bias").className="bias "+L.cls;$("b-sym").textContent=L.cls==="bull"?"▲":L.cls==="bear"?"▼":"◆";$("b-txt").textContent=L.txt;
