@@ -837,6 +837,7 @@ async def refresh_cal():
 # ไม่มีข้อมูลตัวอย่าง: ดึงไม่ได้ = ขึ้นสถานะ ✗ และข้อมูลเก่าถูกติดป้าย ไม่นำมาคิดคะแนนถ้าเก่าเกิน 8 ชม.
 from urllib.parse import quote
 MKT_TTL = 180
+XAU_TTL = 30                 # ราคาทองดึงแยกถี่กว่าตัวขับอื่น (วินาที)
 FRED_KEY = os.getenv("FRED_API_KEY", "")
 # key: (สัญลักษณ์ Yahoo, ชื่อ, หน่วย, ทิศต่อทอง [+1 ขึ้น=ทองขึ้น, -1 ขึ้น=ทองลง, 0 แสดงเฉยๆ], น้ำหนัก, ขนาดการเปลี่ยนแปลงที่ถือว่าแรงเต็ม)
 MKT = {
@@ -848,7 +849,7 @@ MKT = {
     # XAU ดึงแยกด้วย _xau_spot (Yahoo ไม่มี XAUUSD=X)
     "XAG":    ("SI=F", "เงิน (Futures)", "pct", 0, 0, 1),
 }
-_mkt = {"t": 0.0, "busy": False, "drivers": {}, "big": {}, "err": {}, "next": {}}
+_mkt = {"t": 0.0, "xau_t": 0.0, "busy": False, "xau_busy": False, "drivers": {}, "big": {}, "err": {}, "next": {}}
 _SLOW = {"REAL10": 10800, "COT": 21600, "GDELT": 900}      # ตัวที่ไม่ต้องดึงถี่ (วินาที)
 
 
@@ -1000,8 +1001,28 @@ async def refresh_market():
                 if k in _SLOW:
                     _mkt["next"][k] = now
         _mkt["t"] = now + (600 - MKT_TTL if fails >= 4 else 0)      # Yahoo พลาดเกือบหมด -> พัก 10 นาที ไม่ยิงซ้ำ
+        if "XAU" in _mkt["drivers"]:
+            _mkt["xau_t"] = now
     finally:
         _mkt["busy"] = False
+
+
+async def refresh_xau_only():
+    """ดึงเฉพาะราคาทอง (ถี่กว่าตัวขับอื่น) ไม่รอรอบตลาดเต็ม"""
+    if _mkt["xau_busy"] or _mkt["busy"]:
+        return
+    _mkt["xau_busy"] = True
+    try:
+        async with httpx.AsyncClient(headers={"User-Agent": UA, "Accept": "application/json,*/*"}) as c:
+            r = await _xau_spot(c)
+        _mkt["drivers"]["XAU"] = {**r, "ok_t": time.time()}
+        _mkt["err"].pop("XAU", None)
+        _mkt["xau_t"] = time.time()
+    except Exception as ex:
+        _mkt["err"]["XAU"] = f"{_err(ex)} {str(ex)[:80]}".strip()
+        _log(f"ตลาด XAU (only): {_mkt['err']['XAU']}")
+    finally:
+        _mkt["xau_busy"] = False
 
 
 def market_view(now):
@@ -1153,6 +1174,12 @@ async def calendar_api():
         tk.add_done_callback(_bg.discard)
         if not _mkt["drivers"]:
             await asyncio.wait({tk}, timeout=6)
+    elif time.time() - _mkt.get("xau_t", 0) > XAU_TTL:     # ราคาทองอย่างเดียว ทุก ~30 วิ
+        tk = asyncio.create_task(refresh_xau_only())
+        _bg.add(tk)
+        tk.add_done_callback(_bg.discard)
+        if "XAU" not in _mkt["drivers"]:
+            await asyncio.wait({tk}, timeout=5)
     async with _lock:
         if time.time() - _cache["t"] > CACHE_SECONDS:
             await refresh()
@@ -1660,7 +1687,7 @@ $("combo").onclick=e=>{if(e.target.id!=="alert-btn")return;alertOn=!alertOn;
   if(alertOn){beep();if("Notification" in window&&Notification.permission==="default")Notification.requestPermission()}
   e.target.textContent=alertOn?"🔔 แจ้งเตือน: เปิด":"🔕 แจ้งเตือน: ปิด"};
 setInterval(()=>{updateNext();checkAlert()},1000);
-setInterval(loadCal,60000);loadCal();
+setInterval(loadCal,30000);loadCal();  // ดึงปฏิทิน+ราคาทองทุก 30 วิ
 </script></body></html>"""
 
 
