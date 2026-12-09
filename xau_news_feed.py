@@ -845,7 +845,7 @@ MKT = {
     "US2Y":   ("2YY=F", "ผลตอบแทนพันธบัตร 2 ปี", "bp", -1, 0.7, 8),
     "EURUSD": ("EURUSD=X", "EUR/USD", "pct", 1, 0.6, 0.5),
     "USDJPY": ("JPY=X", "USD/JPY", "pct", -1, 0.4, 0.6),
-    "XAU":    ("GC=F", "ทอง (Futures)", "pct", 0, 0, 1),
+    "XAU":    ("XAUUSD=X", "ทอง XAUUSD (Spot)", "pct", 0, 0, 1),
     "XAG":    ("SI=F", "เงิน (Futures)", "pct", 0, 0, 1),
 }
 _mkt = {"t": 0.0, "busy": False, "drivers": {}, "big": {}, "err": {}, "next": {}}
@@ -953,7 +953,7 @@ def market_view(now):
             num += d["w"] * d["score"]
             den += d["w"]
     px = {d["key"]: d["px"] for d in drv if d["fresh"]}
-    # ราคาทอง + % เปลี่ยนวันนี้ (จาก GC=F)
+    # ราคาทอง + % เปลี่ยนวันนี้ (XAUUSD Spot)
     xau = next((d for d in drv if d["key"] == "XAU"), None)
     gold = None
     if xau and xau.get("px") is not None:
@@ -1526,7 +1526,7 @@ function renderGold(){
   const chgTxt=chg==null?"":((chg>=0?"+":"")+chg.toFixed(2)+"%");
   el.innerHTML=`ทอง <span style="color:${col}">$${g.px.toFixed(1)}${arrow} ${chgTxt}</span>`;
   el.style.color="var(--gold)";
-  el.title=g.fresh?"ราคาทอง Futures (GC=F) จาก Yahoo":"ข้อมูลทองอาจเก่า";
+  el.title=g.fresh?"ราคาทอง XAUUSD Spot จาก Yahoo":"ข้อมูลทองอาจเก่า";
 }
 function renderMaster(){if(!CAL||!CAL.combined)return;const c=CAL.combined,L=mlabel(c,CAL.outlook),bp=Math.round((c.total+100)/2);
   $("bias").className="bias "+L.cls;$("b-sym").textContent=L.cls==="bull"?"▲":L.cls==="bear"?"▼":"◆";$("b-txt").textContent=L.txt;
