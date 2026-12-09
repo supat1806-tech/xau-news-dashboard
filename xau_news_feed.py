@@ -360,8 +360,10 @@ BKK = timezone(timedelta(hours=7))
 FF_JSONS = ["https://nfs.faireconomy.media/ff_calendar_thisweek.json"]   # ฟีดนี้จำกัดความถี่เข้ม: ห้ามยิงถี่
 FF_HTML = "https://www.forexfactory.com/calendar?week=this"
 FF_NEXT = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
+# แหล่งสำรองเมื่อ FF โดน 429 — PipAtlas รวม actual บางส่วนแล้ว
+ALT_CAL = "https://pipatlas.com/api/calendar"
 FF_COOKIE = os.getenv("FF_COOKIE", "")     # ถ้า FF บล็อก ให้คัดลอก Cookie จากเบราว์เซอร์มาใส่
-CAL_TTL = 600                # ตารางเวลาแทบไม่เปลี่ยน ดึงทุก 10 นาทีพอ (ฟีด FF จำกัดความถี่)
+CAL_TTL = 900                # ดึงทุก 15 นาที (ลดโอกาสโดน rate limit)
 CAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ff_cache.json")
 THEMES = {"infl": "เงินเฟ้อ", "labor": "แรงงาน", "fed": "เฟด/นโยบาย", "growth": "เศรษฐกิจ/บริโภค", "rates": "พันธบัตร/ประมูล", "other": "อื่นๆ"}
 # (regex, หัวข้อ, น้ำหนัก, usd_sign)  usd_sign +1 = ตัวเลขสูงกว่าคาด -> ดอลลาร์/ดอกเบี้ยหนุน -> ทองลบ ; -1 = กลับด้าน
@@ -546,6 +548,27 @@ def _parse_ff_json(data):
             for e in data if e.get("country") == "USD"]
 
 
+def _parse_pipatlas(data):
+    """แปลง JSON จาก pipatlas.com/api/calendar -> รูปแบบเดียวกับ FF"""
+    out = []
+    for e in data.get("events") or []:
+        if (e.get("currency") or "").upper() != "USD":
+            continue
+        impact = e.get("impact") or ""
+        if impact not in ("High", "Medium", "Low", "Holiday"):
+            impact = {"high": "High", "medium": "Medium", "low": "Low", "holiday": "Holiday"}.get(str(impact).lower(), impact)
+        try:
+            ts = datetime.fromisoformat(e["date"].replace("Z", "+00:00")).timestamp()
+        except Exception:
+            continue
+        out.append({"title": e.get("name") or e.get("title") or "",
+                    "ts": ts, "impact": impact,
+                    "forecast": e.get("forecast") or "", "previous": e.get("previous") or "",
+                    "actual": e.get("actual") or ""})
+    out.sort(key=lambda x: x["ts"])
+    return out
+
+
 LOCAL_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ff_calendar.html")
 FF_HTML_TZ = float(os.getenv("FF_HTML_TZ", "7"))   # โซนเวลาที่หน้า FF แสดงให้คุณ (UTC+?) ของคุณคือเวลาไทย = 7
 _IMP = {"red": "High", "ora": "Medium", "yel": "Low", "gra": "Holiday"}
@@ -709,22 +732,39 @@ async def refresh_cal():
     try:
         st = {"schedule": "ok", "actuals": "ok", "stale": False, "partial": False, "detail": ""}
         raw = []
+        hit_429 = False
         async with httpx.AsyncClient(headers={"User-Agent": UA, "Accept": "application/json,text/html,*/*", "Accept-Language": "en-US,en;q=0.9"}) as c:
-            for url in FF_JSONS:                           # ลองทีละแหล่ง จนกว่าจะได้
+            for url in FF_JSONS:                           # ลอง FF ก่อน
                 try:
                     r = await _get(c, url, timeout=15)
                     r.raise_for_status()
                     raw = _parse_ff_json(r.json())
                     raw.sort(key=lambda x: x["ts"])
                     st["schedule"] = "ok"
+                    st["source"] = "ForexFactory"
                     break
                 except Exception as ex:
                     st["schedule"] = _err(ex)
                     st["detail"] = str(ex)[:120]
+                    hit_429 = hit_429 or "429" in st["schedule"]
                     _log(f"ตาราง {url} -> {_err(ex)} {str(ex)[:160]}")
                     raw = []
                     await asyncio.sleep(2)
-            if raw and time.time() - _cal["next_t"] > 6 * 3600:      # ตารางสัปดาห์หน้า ดึงทุก 6 ชม. (ฟีดจำกัดความถี่)
+            # FF ล้ม → ลอง PipAtlas (มี actual บางส่วน + ไม่โดน rate limit เดียวกับ FF)
+            if not raw:
+                try:
+                    r = await _get(c, ALT_CAL, timeout=15)
+                    r.raise_for_status()
+                    raw = _parse_pipatlas(r.json())
+                    if raw:
+                        st["schedule"] = "ok"
+                        st["source"] = "PipAtlas"
+                        st["actuals"] = "ok"   # pipatlas รวมค่าจริงบางส่วนมาแล้ว
+                        _log(f"ใช้ PipAtlas สำรอง: ข่าว USD {len(raw)} รายการ")
+                except Exception as ex:
+                    st["detail"] = (st.get("detail") or "") + " | PipAtlas: " + _err(ex)
+                    _log(f"PipAtlas สำรอง -> {_err(ex)} {str(ex)[:140]}")
+            if raw and st.get("source") == "ForexFactory" and time.time() - _cal["next_t"] > 6 * 3600:
                 try:
                     r = await _get(c, FF_NEXT, timeout=15)
                     r.raise_for_status()
@@ -733,14 +773,15 @@ async def refresh_cal():
                     raw.sort(key=lambda x: x["ts"])
                     _cal["next_t"] = time.time()
                 except Exception as ex:
-                    _cal["next_t"] = time.time() - 6 * 3600 + 1800         # พลาด -> ลองใหม่ใน 30 นาที
+                    _cal["next_t"] = time.time() - 6 * 3600 + 1800
                     _log(f"ตารางสัปดาห์หน้า -> {_err(ex)} {str(ex)[:140]}")
             if not raw:
                 raw, mt, name = _read_local()
                 if raw:
                     st["local"], st["local_t"], st["local_name"] = True, mt, name
                     _log(f"ออนไลน์ดึงไม่ได้ -> ใช้ไฟล์ {name} ที่เซฟเอง")
-            if raw:
+            # ดึงค่าจริงจากหน้า FF เฉพาะตอนไม่ได้โดน 429 และไม่ได้ใช้ PipAtlas
+            if raw and not hit_429 and st.get("source") != "PipAtlas":
                 try:
                     r = await _get(c, FF_HTML, headers={"Cookie": FF_COOKIE} if FF_COOKIE else {}, timeout=15, follow_redirects=True)
                     r.raise_for_status()
@@ -751,24 +792,26 @@ async def refresh_cal():
                 except Exception as ex:
                     st["actuals"] = _err(ex)
                     _log(f"ค่าจริง (หน้า FF) -> {_err(ex)} {str(ex)[:160]}")
+            elif hit_429:
+                st["actuals"] = "ข้าม (โดน 429)"
         disk = _load_cal()
         old = _cal["raw"] or disk.get("raw", [])
         now = time.time()
         if raw:
             oldmap = {_key(o): o for o in old}
-            for e in raw:                                  # ค่าที่เคยได้แล้วไม่หายไปเมื่อรอบนี้ว่าง
+            for e in raw:
                 o = oldmap.get(_key(e))
                 if o:
                     for k in ("actual", "forecast", "previous"):
                         e[k] = e[k] or o.get(k, "")
             win = lambda e: now - 3 * 86400 <= e["ts"] <= now + 4 * 86400
             n_old, n_new = sum(map(win, old)), sum(map(win, raw))
-            if n_old and n_new < 0.6 * n_old:              # รอบนี้ได้ไม่ครบ -> เติมจากของเดิม
+            if n_old and n_new < 0.6 * n_old:
                 have = {_key(e) for e in raw}
                 raw += [o for o in old if win(o) and _key(o) not in have]
                 raw.sort(key=lambda x: x["ts"])
                 st["partial"] = True
-            last = max(e["ts"] for e in raw)                       # เหตุการณ์อนาคตที่เคยได้ (เช่น สัปดาห์หน้า) ไม่หายไปเมื่อรอบนี้ไม่ได้ดึงซ้ำ
+            last = max(e["ts"] for e in raw)
             have = {_key(e) for e in raw}
             raw += [o for o in old if o["ts"] > last and _key(o) not in have]
             raw = sorted((e for e in raw if e["ts"] > now - 10 * 86400), key=lambda x: x["ts"])
@@ -777,12 +820,14 @@ async def refresh_cal():
             _cal.update(raw=raw, ok_t=okt)
         else:
             _log("ดึงตารางไม่ได้ทุกแหล่ง -> ใช้แคชเก่า")
-            st["stale"] = True                             # ดึงไม่ได้ -> ใช้ข้อมูลล่าสุดที่เคยดี (ไม่มีข้อมูลตัวอย่าง)
+            st["stale"] = True
             _cal.update(raw=old, ok_t=disk.get("ok_t", _cal["ok_t"]))
-        bad = st["stale"] or st["partial"] or st["actuals"] != "ok" or st.get("local")
-        retry = 1200 if st["schedule"] == "HTTP 429" else 180 if bad else CAL_TTL   # โดนจำกัดความถี่ -> พัก 20 นาที ไม่ยิงซ้ำ
+        bad = st["stale"] or st["partial"] or st["actuals"] not in ("ok", "ข้าม (โดน 429)") or st.get("local")
+        # โดน 429 → พักนานขึ้น (40 นาที) ไม่ยิงซ้ำ
+        retry = 2400 if hit_429 else (180 if bad else CAL_TTL)
         st["retry_in"] = retry
-        _cal.update(t=now - CAL_TTL + retry, status=st)   # พลาด = ลองใหม่ใน 3 นาที
+        st["hit_429"] = hit_429
+        _cal.update(t=now - CAL_TTL + retry, status=st)
     finally:
         _cal["busy"] = False
 
@@ -908,8 +953,14 @@ def market_view(now):
             num += d["w"] * d["score"]
             den += d["w"]
     px = {d["key"]: d["px"] for d in drv if d["fresh"]}
+    # ราคาทอง + % เปลี่ยนวันนี้ (จาก GC=F)
+    xau = next((d for d in drv if d["key"] == "XAU"), None)
+    gold = None
+    if xau and xau.get("px") is not None:
+        gold = {"px": xau["px"], "chg": xau.get("chg"), "fresh": xau.get("fresh", False),
+                "asof": xau.get("asof")}
     return {"drivers": drv, "n": round(num / den * 100) if den else None, "big": _mkt["big"], "errors": _mkt["err"],
-            "t": _mkt["t"], "fred_hint": not FRED_KEY,
+            "t": _mkt["t"], "fred_hint": not FRED_KEY, "gold": gold,
             "ratio": round(px["XAU"] / px["XAG"], 1) if px.get("XAU") and px.get("XAG") else None}
 
 
@@ -1232,7 +1283,9 @@ footer{color:var(--mut);font-size:12px;text-align:center;padding:10px 0 50px;bor
 <header><div class="wrap hrow">
   <div class="brand"><div class="logo">🥇</div>
     <div><h1>XAUUSD News Dashboard</h1><div class="sub">ข่าว + ปฏิทิน USD ที่กระทบทองคำ · ประเมินรวม · แปลไทยอัตโนมัติ</div></div></div>
-  <div class="live"><span class="dot"></span><span id="upd">กำลังโหลด…</span>
+  <div class="live" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <div id="gold-px" style="font-weight:700;font-size:15px;font-variant-numeric:tabular-nums;color:var(--gold)">ทอง –</div>
+    <span class="dot"></span><span id="upd">กำลังโหลด…</span>
     <button class="btn" id="refresh">↻ รีเฟรช</button></div>
 </div></header>
 
@@ -1392,7 +1445,8 @@ function renderCal(){ if(!CAL)return; const c=CAL.combined, now=CAL.now, st=CAL.
   $("cal-st").className="pill "+(bad?"bad":"ok");
   const ag=st.ok_t?Math.max(0,Math.round((now-st.ok_t)/60)):0,okt=st.ok_t?tm(st.ok_t,true)+" (เก่า "+(ag>=60?Math.floor(ag/60)+" ชม. "+ag%60+" นาที":ag+" นาที")+")":"";
   $("cal-st").title=st.detail||"";
-  $("cal-st").textContent=st.local?"ใช้ไฟล์ "+st.local_name+" ที่เซฟเอง (ออนไลน์: "+st.schedule+") · ไฟล์เมื่อ "+okt:st.schedule==="HTTP 429"?"FF จำกัดความถี่ (429) — พักดึง 20 นาทีให้ปลดล็อก · "+(okt?"ข้อมูลเมื่อ "+okt:"ยังไม่มีแคช"):st.stale?"ดึงใหม่ไม่ได้ ("+st.schedule+") · "+(okt?"ข้อมูลเมื่อ "+okt:"ยังไม่มีแคช")+" · ลองใหม่ทุก 3 นาที":st.partial?"ดึงได้ไม่ครบ เติมจากแคช · "+okt:st.schedule!=="ok"?"ดึงตารางไม่ได้":st.actuals!=="ok"?"ไม่มีค่าจริง ("+st.actuals+") · "+okt:"FF อัปเดต "+okt;
+  const src=st.source||"FF";
+  $("cal-st").textContent=st.local?"ใช้ไฟล์ "+st.local_name+" ที่เซฟเอง (ออนไลน์: "+st.schedule+") · ไฟล์เมื่อ "+okt:st.hit_429&&st.schedule==="ok"?src+" (FF โดน 429 ใช้สำรอง) · "+okt:st.schedule==="HTTP 429"?"FF จำกัดความถี่ (429) — พักดึง ~40 นาที · "+(okt?"ข้อมูลเมื่อ "+okt:"ยังไม่มีแคช"):st.stale?"ดึงใหม่ไม่ได้ ("+st.schedule+") · "+(okt?"ข้อมูลเมื่อ "+okt:"ยังไม่มีแคช")+" · ลองใหม่ทุก 3 นาที":st.partial?"ดึงได้ไม่ครบ เติมจากแคช · "+okt:st.schedule!=="ok"?"ดึงตารางไม่ได้":st.actuals!=="ok"&&st.actuals!=="ข้าม (โดน 429)"?"ไม่มีค่าจริง ("+st.actuals+") · "+okt:src+" อัปเดต "+okt;
   $("cal-lock").innerHTML=c.lock?`<div class="lock">⛔ ช่วงข่าวแรง: ${esc(c.lock)} (${tm(c.lock_ts)}) — งดเปิดออเดอร์ใหม่ ก่อน 30 นาที / หลัง 15 นาที และรอ M15 ยืนยัน</div>`:"";
   const o=CAL.outlook,mk=c.mkt,ML=mlabel(c,o),W=c.w||{},wt=[["cal","ตัวเลข"],["news","ข่าว"],["mkt","ตลาด"]].filter(x=>W[x[0]]).map(x=>x[1]+" "+Math.round(W[x[0]]*100)+"%").join(" + ");
   $("combo").innerHTML=`<div class="cbox ${ML.cls}"><small>คำตัดสินรวม (${wt})</small><b>${ML.txt} ${sgn(c.total)}</b>${gz(c.total)}
@@ -1464,11 +1518,21 @@ function renderAdvice(){
   $("adv-pill").textContent=nowKind==="lock"||nowKind==="caution"?"ระวัง":(side?"Sideway":t>0?"Bullish":"Bearish");
   $("adv-body").innerHTML=`<b style="font-size:16px">${title}</b><ul style="margin:10px 0 0;padding-left:20px">${lines.map(x=>"<li>"+x+"</li>").join("")}</ul>`;
 }
+function renderGold(){
+  const g=CAL&&CAL.market&&CAL.market.gold, el=$("gold-px");
+  if(!el)return;
+  if(!g||g.px==null){el.textContent="ทอง –";el.style.color="var(--mut)";return}
+  const chg=g.chg, arrow=chg==null?"":(chg>=0?" ▲":" ▼"), col=chg==null?"var(--gold)":(chg>=0?"var(--green)":"var(--red)");
+  const chgTxt=chg==null?"":((chg>=0?"+":"")+chg.toFixed(2)+"%");
+  el.innerHTML=`ทอง <span style="color:${col}">$${g.px.toFixed(1)}${arrow} ${chgTxt}</span>`;
+  el.style.color="var(--gold)";
+  el.title=g.fresh?"ราคาทอง Futures (GC=F) จาก Yahoo":"ข้อมูลทองอาจเก่า";
+}
 function renderMaster(){if(!CAL||!CAL.combined)return;const c=CAL.combined,L=mlabel(c,CAL.outlook),bp=Math.round((c.total+100)/2);
   $("bias").className="bias "+L.cls;$("b-sym").textContent=L.cls==="bull"?"▲":L.cls==="bear"?"▼":"◆";$("b-txt").textContent=L.txt;
   document.querySelector("#bias .lbl small").textContent="คำตัดสินรวม · ข่าว "+sgn(c.news)+" · ตัวเลข "+(c.has_cal?sgn(c.cal):"–")+" · ตลาด "+(c.mkt==null?"–":sgn(c.mkt))+" → รวม "+sgn(c.total);
   $("m-g").style.width=bp+"%";$("m-r").style.width=(100-bp)+"%";$("l-g").textContent="▲ แรงส่งขึ้น "+bp+"%";$("l-r").textContent="▼ แรงส่งลง "+(100-bp)+"%";
-  renderAdvice()}
+  renderAdvice();renderGold()}
 const f1=(v,u)=>v==null?"–":(v>0?"+":"")+v.toFixed(u==="bp"?1:2)+(u==="bp"?" bp":"%");
 const fpx=d=>d.px==null?"–":d.unit==="bp"?d.px.toFixed(3)+"%":d.key==="EURUSD"?d.px.toFixed(4):d.px.toFixed(2);
 const fas=d=>d.asof==null?"–":typeof d.asof==="string"?d.asof:tm(d.asof,true);
