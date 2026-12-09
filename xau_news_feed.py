@@ -91,8 +91,13 @@ RULES = [
     (r"\b" + USD + r"\b.{0,35}?\b" + DOWN + r"\b", 2.0, "ดอลลาร์อ่อนค่า หนุนทอง"),
     (r"\byields?\b.{0,30}?\b" + UP + r"\b", -2.0, "ผลตอบแทนพันธบัตรสูงขึ้น กดดันทอง"),
     (r"\byields?\b.{0,30}?\b" + DOWN + r"\b", 2.0, "ผลตอบแทนพันธบัตรลดลง หนุนทอง"),
-    (r"\b(?:rate cuts?|cuts? (?:interest )?rates?|dovish|easing|stimulus|pivot)\b", 2.0,
+    # --- ลดดอกเบี้ย / ผ่อนคลาย (ขยายให้จับข่าวการเมืองกดดันเฟดได้) ---
+    (r"\b(?:rate cuts?|cuts? (?:interest )?rates?|dovish|easing|stimulus|pivot|lower rates?|rate reduction)\b", 2.2,
      "คาดลดดอกเบี้ย/ผ่อนคลายนโยบาย หนุนทอง"),
+    (r"\b(?:push(?:es|ing)? for|demand(?:s|ing)?|call(?:s|ing)? for|pressure(?:s)? (?:for|to)|urge(?:s|ing)?).{0,30}\b(?:rate cut|lower rates?|easing|dovish)\b", 2.0,
+     "แรงกดดันให้ลดดอกเบี้ย หนุนทอง"),
+    (r"\b(?:trump|white house|administration).{0,40}\b(?:rate cut|lower rates?|fed|interest rate)\b", 1.8,
+     "แรงกดดันการเมืองต่อเฟด หนุนทอง"),
     (r"\b(?:hawkish|rate hikes?|rate increases?|raises? (?:interest )?rates?|higher for longer|tightening)\b",
      -2.0, "ท่าทีเข้มงวด/ขึ้นดอกเบี้ย กดดันทอง"),
     (r"\bsafe[- ]haven(?!.{0,25}\b(?:fade|fades|wane|wanes|ease|eases|loses|dip|dips|outflows?)\b)", 2.0,
@@ -100,8 +105,14 @@ RULES = [
     (r"\bsafe[- ]haven.{0,25}\b(?:fade|fades|wane|wanes|ease|eases|loses|dip|dips|outflows?)\b", -2.0,
      "แรงซื้อ safe haven ลดลง"),
     (r"\b(?:risk[- ]off|flight to safety|market turmoil)\b", 1.0, "ตลาดหลีกเลี่ยงความเสี่ยง"),
+    # --- ภูมิรัฐศาสตร์ (ขยายคำให้จับ missile / attack / threat ได้ดีขึ้น) ---
     (r"\b(?:war(?! of attrition)|missiles?|airstrikes?|air strikes?|invasion|attacks?|bombed|bomb threats?|"
-     r"tensions?|conflict|(?<!de-)escalat\w*|hostilities|strikes? on)\b", 1.5, "ความเสี่ยงภูมิรัฐศาสตร์ หนุนทอง"),
+     r"tensions?|conflict|(?<!de-)escalat\w*|hostilities|strikes? on|hypersonic|military (?:test|might|buildup))\b", 1.8,
+     "ความเสี่ยงภูมิรัฐศาสตร์ หนุนทอง"),
+    (r"\b(?:houthi|hezbollah|hamas|gaza|red sea|strait of hormuz|taiwan|north korea).{0,40}\b(?:attack|strike|threat|missile|escalat)\b", 1.8,
+     "ความเสี่ยงภูมิรัฐศาสตร์ หนุนทอง"),
+    (r"\b(?:russia|china|iran|israel).{0,30}\b(?:threat|threatens?|poses? a threat|military|missile|attack)\b", 1.5,
+     "ความเสี่ยงภูมิรัฐศาสตร์ หนุนทอง"),
     (r"\b(?:ceasefire|cease-fire|peace (?:deal|talks?)|de-escalat\w*|truce|d[eé]tente)\b", -1.5,
      "ความตึงเครียดผ่อนคลาย ลดแรงซื้อ safe haven"),
     (r"\b(?:tariffs?|trade war|sanctions?)\b", 1.0, "ความไม่แน่นอนด้านการค้า/คว่ำบาตร"),
@@ -154,9 +165,9 @@ def analyze(title: str, summary: str = ""):
     for _, r in hits:
         if r not in reasons:
             reasons.append(r)
-    sent = "bull" if total >= 1.5 else "bear" if total <= -1.5 else "neutral"
+    sent = "bull" if total >= 1.2 else "bear" if total <= -1.2 else "neutral"
     a = abs(total)
-    strength = 3 if a >= 4 else 2 if a >= 2.5 else 1
+    strength = 3 if a >= 3.5 else 2 if a >= 2.0 else 1
     return sent, round(total, 1), strength, reasons[:3]
 # ---- SENTIMENT END ----
 
@@ -1233,6 +1244,10 @@ footer{color:var(--mut);font-size:12px;text-align:center;padding:10px 0 50px;bor
       <div class="mlab"><span class="g" id="l-g">▲ ขาขึ้น –</span><span class="r" id="l-r">▼ ขาลง –</span></div></div>
   </section>
 
+  <section class="cal" id="advice" style="margin-bottom:14px">
+    <div class="chead"><h2>🎯 คำแนะนำการตัดสินใจ (ใช้ร่วมกับกราฟ)</h2><span class="pill" id="adv-pill">รอข้อมูล…</span></div>
+    <div id="adv-body" style="font-size:14.5px;line-height:1.7;color:var(--tx)"></div>
+  </section>
 
   <section class="cal" id="regime">
     <div class="chead"><h2>🧭 คาดการณ์สภาวะตลาด · Sideway / Trend และช่วงเวลา</h2><span class="pill" id="rg-pill">รอข้อมูล…</span></div>
@@ -1407,10 +1422,53 @@ function why(c){if(!c.has_cal&&c.mkt==null)return "ใช้ข่าวพา�
 function mlabel(c,o){const t=c.total,side=!o||o.regime==="sideway",d=t>0?"ขึ้น":"ลง";
   if(side)return{txt:"Sideway"+(Math.abs(t)>=10?" · เอนไป"+d:""),cls:"neu"};
   return{txt:(o.regime==="trend"?"Trend ขา"+d:"เอนเอียงขา"+d+" (Trend อ่อน)"),cls:t>0?"bull":"bear"}}
+function renderAdvice(){
+  if(!CAL||!CAL.combined)return;
+  const c=CAL.combined,o=CAL.outlook,t=c.total,side=o&&o.regime==="sideway";
+  const nowKind=o?o.now_kind:"base";
+  let pill="ok",title="",lines=[];
+  if(nowKind==="lock"){
+    pill="bad"; title="⛔ งดเปิดออเดอร์ใหม่";
+    lines=["อยู่ในช่วงข่าวแรง (30 นาทีก่อน – 15 นาทีหลัง)","รอให้ข่าวผ่านและดูปฏิกิริยาบน M15 ก่อนตัดสินใจ"];
+  }else if(nowKind==="closed"){
+    pill="bad"; title="ตลาดปิดสุดสัปดาห์";
+    lines=["รอเปิดตลาดแล้วประเมินใหม่","ใช้เวลานี้ดูโครงสร้างกราฟและโซนสำคัญ"];
+  }else if(nowKind==="caution"){
+    pill="bad"; title="ช่วงผันผวนหลังข่าว — ระวัง";
+    lines=["ราคาอาจเหวี่ยงแรงใน 30–60 นาทีนี้","ถ้าจะเข้า ใช้ขนาดเล็กและตั้ง SL ชัด"];
+  }else if(nowKind==="pre"){
+    title="รอข่าวสำคัญ — ตลาดมักนิ่งแคบ";
+    lines=["หลีกเลี่ยงการเปิดออเดอร์ใหญ่ก่อนข่าวแดง","รอผลแล้วค่อยตามทิศทาง"];
+  }else if(side||Math.abs(t)<20){
+    title="Sideway / ทิศทางยังไม่ชัด";
+    lines=["ไม่ chase ราคา","รอ breakout ชัดหรือข่าวใหม่ที่มีทิศ","เน้น trade ช่วงสั้น ๆ หรือรอดู"];
+  }else if(t>=40){
+    title="Trend ขาขึ้นค่อนข้างชัด — เน้น Long";
+    lines=["Prefer Long บน pullback / โซน지지","หลีกเลี่ยงการไล่ Short ทวนเทรนด์","ยืนยันด้วยโครงสร้างกราฟ + EMA ก่อนเข้า"];
+  }else if(t>=20){
+    title="เอนเอียงขาขึ้น — หาจังหวะ Long";
+    lines=["Long บนการย่อตัวมีโอกาสดีกว่า","ถ้าจะ Short ต้องมีเหตุผลจากกราฟชัดเจน","ระวังข่าวแดงที่อาจพลิกทิศ"];
+  }else if(t<=-40){
+    title="Trend ขาลงค่อนข้างชัด — เน้น Short";
+    lines=["Prefer Short บน pullback / โซนต้าน","หลีกเลี่ยงการไล่ Long ทวนเทรนด์","ยืนยันด้วยโครงสร้างกราฟ + EMA ก่อนเข้า"];
+  }else{
+    title="เอนเอียงขาลง — หาจังหวะ Short";
+    lines=["Short บนการดีดขึ้นมีโอกาสดีกว่า","ถ้าจะ Long ต้องมีเหตุผลจากกราฟชัดเจน","ระวังข่าวที่หนุนทองฉับพลัน"];
+  }
+  if(o&&o.next&&o.next.impact==="High"){
+    const mins=Math.round((o.next.ts-CAL.now)/60);
+    if(mins>0&&mins<=180) lines.push("ข่าวแดงถัดไปใน ~"+mins+" นาที ("+esc(o.next.title)+") — ระวังการเปิดออเดอร์ใหญ่");
+  }
+  lines.push("⚠ ใช้ประกอบการตัดสินใจเท่านั้น ไม่ใช่สัญญาณเข้าออเดอร์โดยตรง — ต้องดูกราฟร่วมด้วย");
+  $("adv-pill").className="pill "+pill;
+  $("adv-pill").textContent=nowKind==="lock"||nowKind==="caution"?"ระวัง":(side?"Sideway":t>0?"Bullish":"Bearish");
+  $("adv-body").innerHTML=`<b style="font-size:16px">${title}</b><ul style="margin:10px 0 0;padding-left:20px">${lines.map(x=>"<li>"+x+"</li>").join("")}</ul>`;
+}
 function renderMaster(){if(!CAL||!CAL.combined)return;const c=CAL.combined,L=mlabel(c,CAL.outlook),bp=Math.round((c.total+100)/2);
   $("bias").className="bias "+L.cls;$("b-sym").textContent=L.cls==="bull"?"▲":L.cls==="bear"?"▼":"◆";$("b-txt").textContent=L.txt;
   document.querySelector("#bias .lbl small").textContent="คำตัดสินรวม · ข่าว "+sgn(c.news)+" · ตัวเลข "+(c.has_cal?sgn(c.cal):"–")+" · ตลาด "+(c.mkt==null?"–":sgn(c.mkt))+" → รวม "+sgn(c.total);
-  $("m-g").style.width=bp+"%";$("m-r").style.width=(100-bp)+"%";$("l-g").textContent="▲ แรงส่งขึ้น "+bp+"%";$("l-r").textContent="▼ แรงส่งลง "+(100-bp)+"%"}
+  $("m-g").style.width=bp+"%";$("m-r").style.width=(100-bp)+"%";$("l-g").textContent="▲ แรงส่งขึ้น "+bp+"%";$("l-r").textContent="▼ แรงส่งลง "+(100-bp)+"%";
+  renderAdvice()}
 const f1=(v,u)=>v==null?"–":(v>0?"+":"")+v.toFixed(u==="bp"?1:2)+(u==="bp"?" bp":"%");
 const fpx=d=>d.px==null?"–":d.unit==="bp"?d.px.toFixed(3)+"%":d.key==="EURUSD"?d.px.toFixed(4):d.px.toFixed(2);
 const fas=d=>d.asof==null?"–":typeof d.asof==="string"?d.asof:tm(d.asof,true);
