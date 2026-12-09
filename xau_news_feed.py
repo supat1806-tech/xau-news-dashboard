@@ -876,9 +876,18 @@ async def _yahoo(c, key):
     return _drv_record(key, m.get("regularMarketPrice"), m.get("chartPreviousClose") or m.get("previousClose"), m.get("regularMarketTime"), closes)
 
 
+def _xau_rec(px, prev, t, name="ทอง XAUUSD (Spot)"):
+    """สร้าง record ราคาทองโดยตรง (ไม่ผ่าน MKT ที่ default unit=bp)"""
+    if px is None or not prev:
+        raise ValueError("ไม่มีราคาทอง")
+    chg = (float(px) / float(prev) - 1) * 100
+    return {"key": "XAU", "name": name, "unit": "pct", "px": float(px), "chg": chg,
+            "chg1h": None, "score": 0.0, "w": 0, "asof": t}
+
+
 async def _xau_spot(c):
     """ราคา XAUUSD Spot จาก currency-api (ใกล้เคียงโบรก) — fallback เป็น GC=F ถ้าจำเป็น"""
-    # 1) Spot จาก currency-api (usd→xau เป็น ounces ต่อ 1 USD → กลับเศษ)
+    # 1) Spot จาก currency-api (usd→xau = ounces ต่อ 1 USD → กลับเศษ)
     try:
         r = await _get(c, "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", timeout=12)
         r.raise_for_status()
@@ -887,7 +896,6 @@ async def _xau_spot(c):
         if not xau:
             raise ValueError("ไม่มี xau ใน currency-api")
         px = 1.0 / float(xau)
-        # ย้อนหลัง 1 วัน เพื่อคำนวณ % เปลี่ยน
         prev = None
         try:
             from datetime import date as _date
@@ -903,10 +911,8 @@ async def _xau_spot(c):
         except Exception:
             pass
         if not prev:
-            prev = px  # ไม่มีข้อมูลเมื่อวาน → % = 0
-        rec = _drv_record("XAU", px, prev, time.time())
-        rec.update(name="ทอง XAUUSD (Spot)", key="XAU")
-        return rec
+            prev = px
+        return _xau_rec(px, prev, time.time(), "ทอง XAUUSD (Spot)")
     except Exception as ex:
         _log(f"XAU spot currency-api -> {_err(ex)} {str(ex)[:100]}")
     # 2) fallback: GC=F Futures จาก Yahoo
@@ -914,10 +920,9 @@ async def _xau_spot(c):
     r.raise_for_status()
     res = r.json()["chart"]["result"][0]
     m = res["meta"]
-    closes = [x for x in ((res.get("indicators", {}).get("quote") or [{}])[0].get("close") or []) if x is not None]
-    rec = _drv_record("XAU", m.get("regularMarketPrice"), m.get("chartPreviousClose") or m.get("previousClose"), m.get("regularMarketTime"), closes)
-    rec.update(name="ทอง (Futures GC=F)", key="XAU")
-    return rec
+    px = m.get("regularMarketPrice")
+    prev = m.get("chartPreviousClose") or m.get("previousClose") or px
+    return _xau_rec(px, prev, m.get("regularMarketTime") or time.time(), "ทอง (Futures GC=F)")
 
 
 async def _fred(c):
