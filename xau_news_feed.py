@@ -1159,8 +1159,14 @@ def market_view(now):
     if xau and xau.get("px") is not None:
         gold = {"px": xau["px"], "chg": xau.get("chg"), "fresh": xau.get("fresh", False),
                 "asof": xau.get("asof")}
+    def _snap(key):
+        d = next((x for x in drv if x["key"] == key), None)
+        if not d or d.get("px") is None:
+            return None
+        return {"px": d["px"], "chg": d.get("chg"), "fresh": d.get("fresh", False), "unit": d.get("unit")}
     return {"drivers": drv, "n": round(num / den * 100) if den else None, "big": _mkt["big"], "errors": _mkt["err"],
             "t": _mkt["t"], "fred_hint": not FRED_KEY, "gold": gold,
+            "dxy": _snap("DXY"), "us10y": _snap("US10Y"),
             "ratio": round(px["XAU"] / px["XAG"], 1) if px.get("XAU") and px.get("XAG") else None}
 
 
@@ -1485,17 +1491,35 @@ footer{color:var(--mut);font-size:12px;text-align:center;padding:10px 0 50px;bor
 @media(max-width:1000px){.combo{grid-template-columns:1fr 1fr}}
 .sg.closed{background:repeating-linear-gradient(135deg,#4a4f5c 0 6px,#6b7180 6px 12px);color:#e8eaf0}
 .mkf{color:var(--mut);font-size:12px;line-height:1.7;margin:10px 2px 0}
+.ticks{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.ticks .t{font-weight:700;font-size:13.5px;color:var(--tx)}
+.ticks .t small{font-weight:600;font-size:12px;margin-left:2px}
+.ticks .sep{width:1px;height:16px;background:var(--bd)}
+.summary{margin:12px 0 0;padding:12px 16px;border-radius:14px;background:var(--card);border:1px solid var(--bd);
+  font-size:14px;line-height:1.55;color:var(--tx);display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap}
+.summary b{color:var(--gold)}
+.summary .pill{margin-left:auto}
+.ct td.act.has{color:var(--tx);font-weight:700}
+.ct td.act.has::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--green);margin-left:6px;vertical-align:middle}
+.ct tr.got-act{background:rgba(34,197,94,.06)}
 </style></head><body>
 <header><div class="wrap hrow">
   <div class="brand"><div class="logo">🥇</div>
     <div><h1>XAUUSD News Dashboard</h1><div class="sub">ข่าว + ปฏิทิน USD ที่กระทบทองคำ · ประเมินรวม · แปลไทยอัตโนมัติ</div></div></div>
   <div class="live" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-    <div id="gold-px" style="font-weight:700;font-size:15px;font-variant-numeric:tabular-nums;color:var(--gold)">ทอง –</div>
+    <div class="ticks" id="ticks">
+      <div class="t" id="gold-px">ทอง –</div>
+      <div class="sep"></div>
+      <div class="t" id="dxy-px">DXY –</div>
+      <div class="sep"></div>
+      <div class="t" id="us10y-px">US10Y –</div>
+    </div>
     <span class="dot"></span><span id="upd">กำลังโหลด…</span>
     <button class="btn" id="refresh">↻ รีเฟรช</button></div>
 </div></header>
 
 <main class="wrap">
+  <div class="summary" id="summary"><span>กำลังโหลดสรุป…</span></div>
   <section class="bias neu" id="bias">
     <div class="big"><div class="sym" id="b-sym">◆</div>
       <div class="lbl"><small>ภาพรวมทิศทางทองจากข่าวล่าสุด (<span id="b-win">3</span> ชม.)</small><b id="b-txt">กำลังคำนวณ…</b></div></div>
@@ -1638,10 +1662,20 @@ const cls=v=>v>=20?"bull":v<=-20?"bear":"neu";
 const sgn=v=>(v>0?"+":"")+v;
 function calRow(e,showDay,now){let r=RES[e.res]||RES.wait;
   if(e.res==="info")r=[e.ts>now?"🎤 ระวังผันผวน":"🎤 ผ่านไปแล้ว · ไม่มีตัวเลข","neu"];
-  return `<tr class="${e.next?"nx":""}${e.ts<now?" past":""}"><td class="num">${tm(e.ts,showDay)}</td><td><span class="imp ${esc(e.impact)}" title="${imp[e.impact]||""}"></span></td>
-  <td>${esc(e.title)}<span class="tag">${esc(e.theme_th)}</span>${e.next?'<span class="tag" style="color:var(--gold)">ถัดไป</span>':""}</td>
-  <td class="num act">${esc(e.actual)||"–"}</td><td class="num">${esc(e.forecast)||"–"}</td><td class="num">${esc(e.previous)||"–"}</td>
-  <td><span class="chipr ${r[1]}">${r[0]}</span></td></tr>`}
+  const hasAct=!!(e.actual&&String(e.actual).trim());
+  // ผลต่อทอง: ถ้ามีผลจริงแล้วโชว์ทิศชัด + คะแนน
+  let impactChip=`<span class="chipr ${r[1]}">${r[0]}</span>`;
+  if(hasAct&&e.res!=="info"&&e.res!=="wait"&&e.res!=="none"){
+    const sc=(e.score!=null&&e.score!==0)?` ${e.score>0?"+":""}${Number(e.score).toFixed(1)}`:"";
+    const lab=e.res==="bull"?"▲ หนุนทอง"+sc:e.res==="bear"?"▼ กดดันทอง"+sc:e.res==="flat"?"◆ ตามคาด":r[0];
+    impactChip=`<span class="chipr ${r[1]}">${lab}</span>`;
+  }else if(hasAct&&(e.res==="none"||e.res==="wait")){
+    impactChip=`<span class="chipr neu">มีผลจริง · ประเมินไม่ได้</span>`;
+  }
+  return `<tr class="${e.next?"nx":""}${e.ts<now?" past":""}${hasAct?" got-act":""}"><td class="num">${tm(e.ts,showDay)}</td><td><span class="imp ${esc(e.impact)}" title="${imp[e.impact]||""}"></span></td>
+  <td>${esc(e.title)}<span class="tag">${esc(e.theme_th)}</span>${e.next?'<span class="tag" style="color:var(--gold)">ถัดไป</span>':""}${hasAct?'<span class="tag" style="color:var(--green)">มีผลจริง</span>':""}</td>
+  <td class="num act${hasAct?" has":""}">${hasAct?esc(e.actual):"–"}</td><td class="num">${esc(e.forecast)||"–"}</td><td class="num">${esc(e.previous)||"–"}</td>
+  <td>${impactChip}</td></tr>`}
 function calTable(rows,showDay,now){let h="",marked=false;
   rows.forEach(e=>{if(!marked&&e.ts>now){h+='<tr class="nowline" id="nowrow"><td colspan="7">▼ ตอนนี้ '+tm(now)+' ▼</td></tr>';marked=true}h+=calRow(e,showDay,now)});
   if(!marked&&rows.length)h+='<tr class="nowline" id="nowrow"><td colspan="7">▲ ตอนนี้ '+tm(now)+' — ไม่มีข่าวถัดไปในช่วงนี้</td></tr>';
@@ -1724,21 +1758,67 @@ function renderAdvice(){
   $("adv-pill").textContent=nowKind==="lock"||nowKind==="caution"?"ระวัง":(side?"Sideway":t>0?"Bullish":"Bearish");
   $("adv-body").innerHTML=`<b style="font-size:16px">${title}</b><ul style="margin:10px 0 0;padding-left:20px">${lines.map(x=>"<li>"+x+"</li>").join("")}</ul>`;
 }
+function tickHtml(label, d, kind){
+  if(!d||d.px==null) return `${label} <span style="color:var(--mut)">–</span>`;
+  const chg=d.chg, col=chg==null?"var(--tx)":(chg>=0?"var(--green)":"var(--red)");
+  const arrow=chg==null?"":(chg>=0?" ▲":" ▼");
+  let pxTxt;
+  if(kind==="gold") pxTxt="$"+d.px.toFixed(1);
+  else if(kind==="yield") pxTxt=d.px.toFixed(3)+"%";
+  else pxTxt=d.px.toFixed(2);
+  const chgTxt=chg==null?"":((chg>=0?"+":"")+Number(chg).toFixed(kind==="yield"?1:2)+(kind==="yield"?"bp":"%"));
+  return `${label} <span style="color:${col}">${pxTxt}${arrow} <small>${chgTxt}</small></span>`;
+}
 function renderGold(){
-  const g=CAL&&CAL.market&&CAL.market.gold, el=$("gold-px");
-  if(!el)return;
-  if(!g||g.px==null){el.textContent="ทอง –";el.style.color="var(--mut)";return}
-  const chg=g.chg, arrow=chg==null?"":(chg>=0?" ▲":" ▼"), col=chg==null?"var(--gold)":(chg>=0?"var(--green)":"var(--red)");
-  const chgTxt=chg==null?"":((chg>=0?"+":"")+chg.toFixed(2)+"%");
-  el.innerHTML=`ทอง <span style="color:${col}">$${g.px.toFixed(1)}${arrow} ${chgTxt}</span>`;
-  el.style.color="var(--gold)";
-  el.title=g.fresh?"ราคาทอง XAUUSD Spot":"ข้อมูลทองอาจเก่า";
+  const m=CAL&&CAL.market;
+  const gEl=$("gold-px"), dEl=$("dxy-px"), yEl=$("us10y-px");
+  if(gEl){gEl.innerHTML=tickHtml("ทอง", m&&m.gold, "gold"); gEl.title=(m&&m.gold&&m.gold.fresh)?"XAUUSD live":"ข้อมูลทองอาจเก่า"}
+  if(dEl){dEl.innerHTML=tickHtml("DXY", m&&m.dxy, "dxy"); dEl.title="ดัชนีดอลลาร์"}
+  if(yEl){yEl.innerHTML=tickHtml("US10Y", m&&m.us10y, "yield"); yEl.title="ผลตอบแทนพันธบัตร 10 ปี"}
+}
+function adviceOneLiner(c,o){
+  const t=c.total, side=o&&o.regime==="sideway", nowKind=o?o.now_kind:"base";
+  if(nowKind==="lock") return "งดเปิดออเดอร์ — ช่วงข่าวแรง";
+  if(nowKind==="closed") return "ตลาดปิดสุดสัปดาห์ — รอเปิดแล้วประเมินใหม่";
+  if(nowKind==="caution") return "ช่วงผันผวนหลังข่าว — ระวังขนาดไม้";
+  if(nowKind==="pre") return "รอข่าวสำคัญ — เลี่ยงเปิดออเดอร์ใหญ่";
+  if(side||Math.abs(t)<20) return "Sideway — รอย่อ/breakout ชัด";
+  if(t>=40) return "Trend ขาขึ้น — เน้น Long บนย่อ";
+  if(t>=20) return "เอนเอียงขาขึ้น — หาจังหวะ Long บนย่อ";
+  if(t<=-40) return "Trend ขาลง — เน้น Short บนดีด";
+  return "เอนเอียงขาลง — หาจังหวะ Short บนดีด";
+}
+function renderSummary(){
+  const el=$("summary"); if(!el||!CAL||!CAL.combined)return;
+  const c=CAL.combined,o=CAL.outlook,L=mlabel(c,o),m=CAL.market||{};
+  const g=m.gold, goldTxt=(g&&g.px!=null)?("$"+g.px.toFixed(1)): "–";
+  let nextTxt="ไม่มีข่าวแดงใกล้ ๆ";
+  if(o&&o.next){
+    const mins=Math.max(0,Math.round((o.next.ts-CAL.now)/60));
+    const tstr=mins>=60?Math.floor(mins/60)+" ชม. "+(mins%60)+" น.":mins+" น.";
+    nextTxt="ข่าว"+((o.next.impact==="High")?"แดง":"ส้ม")+"ถัดไป "+tstr+" ("+o.next.title+")";
+  }
+  // สรุปผลจริงล่าสุดที่ออกแล้ว
+  const released=(CAL.events||[]).filter(e=>e.actual&&String(e.actual).trim()&&e.ts<=CAL.now)
+    .sort((a,b)=>b.ts-a.ts).slice(0,2);
+  let actTxt="";
+  if(released.length){
+    actTxt=released.map(e=>{
+      const dir=e.res==="bull"?"หนุนทอง":e.res==="bear"?"กดดันทอง":e.res==="flat"?"ตามคาด":"–";
+      return e.title+" "+e.actual+" → "+dir;
+    }).join(" · ");
+  }else actTxt="ยังไม่มีผลจริงใหม่";
+  const tip=adviceOneLiner(c,o);
+  const pillCls=L.cls==="bull"?"ok":L.cls==="bear"?"bad":"ok";
+  el.innerHTML=`<span><b>${L.txt}</b> · ทอง ${goldTxt} · ${esc(nextTxt)} · <b>${esc(tip)}</b></span>
+    <span class="pill ${pillCls}">${c.has_cal?"ตัวเลข "+sgn(c.cal):"รอตัวเลข"} · ข่าว ${sgn(c.news)}</span>
+    <span style="width:100%;color:var(--mut);font-size:12.5px">ผลจริงล่าสุด: ${esc(actTxt)}</span>`;
 }
 function renderMaster(){if(!CAL||!CAL.combined)return;const c=CAL.combined,L=mlabel(c,CAL.outlook),bp=Math.round((c.total+100)/2);
   $("bias").className="bias "+L.cls;$("b-sym").textContent=L.cls==="bull"?"▲":L.cls==="bear"?"▼":"◆";$("b-txt").textContent=L.txt;
   document.querySelector("#bias .lbl small").textContent="คำตัดสินรวม · ข่าว "+sgn(c.news)+" · ตัวเลข "+(c.has_cal?sgn(c.cal):"–")+" · ตลาด "+(c.mkt==null?"–":sgn(c.mkt))+" → รวม "+sgn(c.total);
   $("m-g").style.width=bp+"%";$("m-r").style.width=(100-bp)+"%";$("l-g").textContent="▲ แรงส่งขึ้น "+bp+"%";$("l-r").textContent="▼ แรงส่งลง "+(100-bp)+"%";
-  renderAdvice();renderGold()}
+  renderAdvice();renderGold();renderSummary()}
 const f1=(v,u)=>v==null?"–":(v>0?"+":"")+v.toFixed(u==="bp"?1:2)+(u==="bp"?" bp":"%");
 const fpx=d=>d.px==null?"–":d.unit==="bp"?d.px.toFixed(3)+"%":d.key==="EURUSD"?d.px.toFixed(4):d.px.toFixed(2);
 const fas=d=>d.asof==null?"–":typeof d.asof==="string"?d.asof:tm(d.asof,true);
