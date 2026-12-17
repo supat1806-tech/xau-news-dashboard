@@ -362,6 +362,7 @@ FF_HTML = "https://www.forexfactory.com/calendar?week=this"
 FF_NEXT = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
 # แหล่งสำรองเมื่อ FF โดน 429 — PipAtlas รวม actual บางส่วนแล้ว
 ALT_CAL = "https://pipatlas.com/api/calendar"
+BIQUOTE_CAL = "https://biquote.io/api/calendar?countries=US"  # มี actual/forecast/previous ฟรี ไม่ต้องใช้คีย์
 FF_COOKIE = os.getenv("FF_COOKIE", "")     # ถ้า FF บล็อก ให้คัดลอก Cookie จากเบราว์เซอร์มาใส่
 CAL_TTL = 900                # ดึงทุก 15 นาที (ลดโอกาสโดน rate limit)
 CAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ff_cache.json")
@@ -500,6 +501,107 @@ def merge_actuals(raw, rows):
                     if rw[k] and not e.get(k):
                         e[k] = rw[k]
                 break
+
+
+def _fmt_cal_num(v, unit=None):
+    """แปลงค่าตัวเลขจาก API ให้เป็นข้อความแสดงในตาราง"""
+    if v is None or v == "":
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    u = (unit or "").lower()
+    if u in ("percent", "percentage", "%"):
+        return f"{x:.1f}%"
+    if abs(x) >= 1000:
+        return f"{x:,.0f}"
+    if abs(x - int(x)) < 1e-9:
+        return str(int(x))
+    return f"{x:.1f}".rstrip("0").rstrip(".")
+
+
+def _norm_title(s):
+    s = re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+    s = s.replace("mom", "m m").replace("yoy", "y y")
+    return s
+
+
+async def fetch_biquote_actuals(client):
+    """ดึงปฏิทินจาก biquote (มี actual) แล้วแปลงเป็นแถวสำหรับ merge"""
+    r = await _get(client, BIQUOTE_CAL, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    if not isinstance(data, list):
+        return []
+    rows = []
+    for e in data:
+        name = e.get("name") or e.get("title") or ""
+        if not name:
+            continue
+        unit = e.get("unit")
+        rows.append({
+            "title": name,
+            "actual": _fmt_cal_num(e.get("actual"), unit),
+            "forecast": _fmt_cal_num(e.get("forecast"), unit),
+            "previous": _fmt_cal_num(e.get("previous"), unit),
+            "ts": None,
+        })
+        # เก็บ ts ถ้ามี
+        try:
+            if e.get("time"):
+                rows[-1]["ts"] = datetime.fromisoformat(e["time"].replace("Z", "+00:00")).timestamp()
+        except Exception:
+            pass
+    return rows
+
+
+def merge_actuals_fuzzy(raw, rows):
+    """จับคู่ชื่อข่าวแบบยืดหยุ่น เพื่อเติม actual จาก biquote"""
+    if not rows:
+        return 0
+    filled = 0
+    used = set()
+    for e in raw:
+        if e.get("actual"):
+            continue
+        et = _norm_title(e.get("title", ""))
+        if not et:
+            continue
+        best_i, best_score = None, 0
+        for i, rw in enumerate(rows):
+            if i in used:
+                continue
+            rt = _norm_title(rw.get("title", ""))
+            if not rt:
+                continue
+            # คะแนนความเหมือนแบบง่าย
+            if et == rt:
+                score = 100
+            elif et in rt or rt in et:
+                score = 80
+            else:
+                ew, rw_ = set(et.split()), set(rt.split())
+                if not ew or not rw_:
+                    continue
+                score = int(100 * len(ew & rw_) / max(len(ew), len(rw_)))
+            # ใกล้เวลา ±2 ชม. โบนัส
+            if score >= 50 and e.get("ts") and rw.get("ts"):
+                if abs(e["ts"] - rw["ts"]) <= 7200:
+                    score += 10
+            if score > best_score and score >= 60:
+                best_score, best_i = score, i
+        if best_i is not None:
+            used.add(best_i)
+            rw = rows[best_i]
+            for k in ("actual", "forecast", "previous"):
+                if rw.get(k) and not e.get(k):
+                    e[k] = rw[k]
+            if rw.get("actual"):
+                filled += 1
+    return filled
 
 
 def _load_cal():
@@ -780,20 +882,37 @@ async def refresh_cal():
                 if raw:
                     st["local"], st["local_t"], st["local_name"] = True, mt, name
                     _log(f"ออนไลน์ดึงไม่ได้ -> ใช้ไฟล์ {name} ที่เซฟเอง")
-            # ดึงค่าจริงจากหน้า FF เฉพาะตอนไม่ได้โดน 429 และไม่ได้ใช้ PipAtlas
-            if raw and not hit_429 and st.get("source") != "PipAtlas":
+            # เติมค่าจริง (actual): ลอง FF HTML ก่อน แล้วตามด้วย biquote (มี actual ชัดเจน)
+            if raw:
+                got_act = 0
+                if not hit_429:
+                    try:
+                        r = await _get(c, FF_HTML, headers={"Cookie": FF_COOKIE} if FF_COOKIE else {}, timeout=15, follow_redirects=True)
+                        r.raise_for_status()
+                        rows = parse_ff_html(r.text)
+                        merge_actuals(raw, rows)
+                        got_act = sum(1 for e in raw if e.get("actual"))
+                    except Exception as ex:
+                        _log(f"ค่าจริง (หน้า FF) -> {_err(ex)} {str(ex)[:160]}")
+                # biquote: แหล่งหลักสำหรับ actual เมื่อ FF โดนบล็อก/ไม่มีค่า
                 try:
-                    r = await _get(c, FF_HTML, headers={"Cookie": FF_COOKIE} if FF_COOKIE else {}, timeout=15, follow_redirects=True)
-                    r.raise_for_status()
-                    rows = parse_ff_html(r.text)
-                    merge_actuals(raw, rows)
-                    if not rows:
-                        st["actuals"] = "อ่านหน้า FF ไม่ได้"
+                    bq = await fetch_biquote_actuals(c)
+                    n = merge_actuals_fuzzy(raw, bq)
+                    got_act = sum(1 for e in raw if e.get("actual"))
+                    if n or got_act:
+                        st["actuals"] = "ok"
+                        st["actuals_src"] = "biquote" if n else st.get("actuals_src", "FF")
+                        _log(f"biquote เติม actual {n} รายการ (รวมมีค่าจริง {got_act})")
+                    elif got_act:
+                        st["actuals"] = "ok"
+                    else:
+                        st["actuals"] = "ยังไม่มีค่าจริงจากแหล่งใด"
                 except Exception as ex:
-                    st["actuals"] = _err(ex)
-                    _log(f"ค่าจริง (หน้า FF) -> {_err(ex)} {str(ex)[:160]}")
-            elif hit_429:
-                st["actuals"] = "ข้าม (โดน 429)"
+                    if got_act:
+                        st["actuals"] = "ok"
+                    else:
+                        st["actuals"] = _err(ex)
+                    _log(f"biquote actuals -> {_err(ex)} {str(ex)[:160]}")
         disk = _load_cal()
         old = _cal["raw"] or disk.get("raw", [])
         now = time.time()
@@ -822,7 +941,7 @@ async def refresh_cal():
             _log("ดึงตารางไม่ได้ทุกแหล่ง -> ใช้แคชเก่า")
             st["stale"] = True
             _cal.update(raw=old, ok_t=disk.get("ok_t", _cal["ok_t"]))
-        bad = st["stale"] or st["partial"] or st["actuals"] not in ("ok", "ข้าม (โดน 429)") or st.get("local")
+        bad = st["stale"] or st["partial"] or st["actuals"] != "ok" or st.get("local")
         # โดน 429 → พักนานขึ้น (40 นาที) ไม่ยิงซ้ำ
         retry = 2400 if hit_429 else (180 if bad else CAL_TTL)
         st["retry_in"] = retry
